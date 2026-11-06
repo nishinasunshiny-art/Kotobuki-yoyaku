@@ -1,0 +1,378 @@
+// 予約システム DBスキーマ
+// 設計書: docs/database.md
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+enum StaffRole {
+  ADMIN
+  MANAGER
+  STAFF
+}
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+}
+
+enum EbicaSyncStatus {
+  NOT_SYNCED
+  SYNCING
+  SYNCED
+  FAILED
+}
+
+enum DrinkPreference {
+  DRINKS
+  NON_DRINKER
+  UNKNOWN
+}
+
+enum CompanionType {
+  PARTNER
+  FAMILY
+  FRIEND
+  BUSINESS
+  ALONE
+  OTHER
+}
+
+enum VisitPurpose {
+  CASUAL
+  BIRTHDAY
+  ANNIVERSARY
+  DATE
+  ENTERTAINMENT
+  DINING
+  OTHER
+}
+
+enum ServicePreference {
+  QUIET
+  TALKATIVE
+  OMAKASE
+  SPECIAL
+  OTHER
+}
+
+enum DishExplanation {
+  NEEDED      // 料理の説明が必要
+  NOT_NEEDED  // 料理の説明は不要
+}
+
+enum TableStatus {
+  AVAILABLE
+  RESERVED
+  OUT_OF_SERVICE
+}
+
+enum NotificationType {
+  RESERVATION_RECEIVED
+  RESERVATION_CONFIRMED
+  RESERVATION_REJECTED
+  STAFF_NEW_REQUEST
+  STAFF_EBICA_ERROR
+  REMINDER
+}
+
+enum NotificationChannel {
+  LINE
+  EMAIL
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+// ---------- Models ----------
+model StaffUser {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  role         StaffRole @default(STAFF)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  notes     CustomerNote[]
+  auditLogs AuditLog[]
+
+  @@map("staff_users")
+}
+
+model LineUser {
+  id          String   @id @default(cuid())
+  lineUserId  String   @unique
+  displayName String?
+  pictureUrl  String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  customer Customer?
+
+  @@map("line_users")
+}
+
+model Customer {
+  id         String  @id @default(cuid())
+  lineUserId String? @unique
+  lineUser   LineUser? @relation(fields: [lineUserId], references: [lineUserId])
+
+  name  String
+  phone String?
+  // 名寄せ用に正規化した電話番号（数字のみ）。LINE未連携の予約で同一顧客を特定するために使う。
+  phoneKey String?
+  email String?
+
+  firstVisitAt     DateTime?
+  lastVisitAt      DateTime?
+  visitCount       Int       @default(0)
+  reservationCount Int       @default(0)
+
+  likes           String[]        @default([])
+  dislikes        String[]        @default([])
+  allergies       String[]        @default([])
+  drinkPreference DrinkPreference @default(UNKNOWN)
+
+  servicePreference ServicePreference?
+  typicalCompanion  String?
+  anniversary       DateTime?
+  birthday          DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  reservations Reservation[]
+  visits       Visit[]
+  notes        CustomerNote[]
+
+  @@index([phone])
+  @@index([phoneKey])
+  @@index([email])
+  @@index([name])
+  @@map("customers")
+}
+
+model CustomerNote {
+  id         String     @id @default(cuid())
+  customerId String
+  customer   Customer   @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  authorId   String?
+  author     StaffUser? @relation(fields: [authorId], references: [id])
+  body       String
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  @@index([customerId])
+  @@map("customer_notes")
+}
+
+model Course {
+  id              String   @id @default(cuid())
+  name            String
+  description     String?
+  priceYen        Int
+  durationMinutes Int?
+  minGuests       Int      @default(1)
+  maxGuests       Int?
+  availableDays   Int[]    @default([])
+  isPublished     Boolean  @default(true)
+  lateNightOnly   Boolean  @default(false)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  reservations Reservation[]
+
+  @@map("courses")
+}
+
+model Table {
+  id           String      @id @default(cuid())
+  name         String
+  capacity     Int
+  status       TableStatus @default(AVAILABLE)
+  ebicaTableId String?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  reservations Reservation[]
+
+  @@map("tables")
+}
+
+model Reservation {
+  id String @id @default(cuid())
+
+  customerId      String
+  customer        Customer @relation(fields: [customerId], references: [id])
+  courseId        String?
+  course          Course?  @relation(fields: [courseId], references: [id])
+  assignedTableId String?
+  assignedTable   Table?   @relation(fields: [assignedTableId], references: [id])
+
+  reservedDate DateTime
+  reservedTime String
+  reservedAt   DateTime
+  partySize    Int
+
+  // この予約が当該顧客の何回目の来店か（予約作成時点のスナップショット・来店完了ベース）。
+  // 1 = 初回。来店完了数が変動しても予約ごとの値は固定して保持する。
+  visitNumber Int?
+
+  status ReservationStatus @default(PENDING)
+
+  companionType     CompanionType?
+  companionNote     String?
+  purpose           VisitPurpose?
+  servicePreference ServicePreference?
+  dishExplanation   DishExplanation?
+  requestNote       String?
+  mealNote          String?
+  allergiesAtRequest String[] @default([])
+  dislikesAtRequest  String[] @default([])
+  likesAtRequest     String[] @default([])
+
+  ebicaSyncStatus    EbicaSyncStatus @default(NOT_SYNCED)
+  ebicaReservationId String?
+  ebicaTableId       String?
+  ebicaRegisteredAt  DateTime?
+  ebicaResponse      Json?
+  idempotencyKey     String? @unique
+
+  requestedAt   DateTime  @default(now())
+  confirmedAt   DateTime?
+  rejectedAt    DateTime?
+  cancelledAt   DateTime?
+  completedAt   DateTime?
+  confirmedById String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  visit         Visit?
+  syncLogs      EbicaSyncLog[]
+  notifications Notification[]
+
+  @@index([customerId])
+  @@index([status])
+  @@index([reservedAt])
+  @@index([ebicaSyncStatus])
+  @@map("reservations")
+}
+
+model Visit {
+  id            String       @id @default(cuid())
+  customerId    String
+  customer      Customer     @relation(fields: [customerId], references: [id])
+  reservationId String?      @unique
+  reservation   Reservation? @relation(fields: [reservationId], references: [id])
+
+  visitedAt     DateTime
+  partySize     Int
+  courseName    String?
+  companionNote String?
+  purpose       VisitPurpose?
+  summary       String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([customerId])
+  @@map("visits")
+}
+
+model Notification {
+  id            String              @id @default(cuid())
+  type          NotificationType
+  channel       NotificationChannel @default(LINE)
+  status        NotificationStatus  @default(PENDING)
+  toLineUserId  String?
+  reservationId String?
+  reservation   Reservation?        @relation(fields: [reservationId], references: [id])
+  payload       Json?
+  error         String?
+  sentAt        DateTime?
+  createdAt     DateTime            @default(now())
+
+  @@index([reservationId])
+  @@map("notifications")
+}
+
+model EbicaSyncLog {
+  id             String      @id @default(cuid())
+  reservationId  String
+  reservation    Reservation @relation(fields: [reservationId], references: [id])
+  operation      String
+  idempotencyKey String?
+  request        Json?
+  response       Json?
+  success        Boolean
+  errorMessage   String?
+  createdAt      DateTime    @default(now())
+
+  @@index([reservationId])
+  @@map("ebica_sync_logs")
+}
+
+model StoreSetting {
+  id                   String   @id @default(cuid())
+  storeName            String
+  closedDays           Int[]    @default([])
+  reservationOpenTime  String?
+  reservationCloseTime String?
+  lastReservationTime  String?
+  bookableDaysAhead    Int      @default(30)
+  cutoffMinutes        Int      @default(60)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  businessHours BusinessHour[]
+
+  @@map("store_settings")
+}
+
+model BusinessHour {
+  id             String       @id @default(cuid())
+  storeSettingId String
+  storeSetting   StoreSetting @relation(fields: [storeSettingId], references: [id], onDelete: Cascade)
+  dayOfWeek      Int
+  openTime       String
+  closeTime      String
+  isClosed       Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([storeSettingId, dayOfWeek])
+  @@map("business_hours")
+}
+
+model AuditLog {
+  id         String     @id @default(cuid())
+  actorId    String?
+  actor      StaffUser? @relation(fields: [actorId], references: [id])
+  action     String
+  targetType String
+  targetId   String?
+  metadata   Json?
+  ip         String?
+  createdAt  DateTime   @default(now())
+
+  @@index([targetType, targetId])
+  @@index([actorId])
+  @@map("audit_logs")
+}
